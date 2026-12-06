@@ -26,6 +26,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "car_oled.h"
+#include "car_arm.h"
+#define ARM_BENCH_MODE 1 /* 1: arm only; 0: original car mode */
 #include <stdio.h>
 #include "tim.h"
 /* USER CODE END Includes */
@@ -1046,6 +1048,52 @@ int main(void)
   MX_TIM2_Init();
   MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
+#if ARM_BENCH_MODE
+  /* Keep motor driver power OFF. This path sends no wheel commands. */
+  CarArm_Init();
+  Pad_Init();
+  CarOLED_Init();
+  US_Init();
+  uint32_t arm_last_poll = HAL_GetTick();
+  while (1) {
+      if ((uint32_t)(HAL_GetTick() - arm_last_poll) >= 20U) {
+          uint32_t now = HAL_GetTick();
+          /* Excessive scheduling gap invalidates old held commands. */
+          if ((uint32_t)(now - arm_last_poll) > 250U) CarArm_PadUpdate(0, 0);
+          arm_last_poll = now;
+          uint8_t valid = Pad_Read();
+          /* 每秒打印一次PS2原始数据 */
+          static uint32_t pad_debug_ms = 0;
+
+          if ((uint32_t)(HAL_GetTick() - pad_debug_ms) >= 1000U)
+          {
+              pad_debug_ms = HAL_GetTick();
+
+              char msg[100];
+              int len = snprintf(msg, sizeof(msg),
+                  "PS2 RAW: %02X %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+                  (unsigned)pad_data[0], (unsigned)pad_data[1],
+                  (unsigned)pad_data[2], (unsigned)pad_data[3],
+                  (unsigned)pad_data[4], (unsigned)pad_data[5],
+                  (unsigned)pad_data[6], (unsigned)pad_data[7],
+                  (unsigned)pad_data[8]);
+
+              if (len > 0 && len < (int)sizeof(msg))
+              {
+                  HAL_UART_Transmit(&huart1,
+                                   (uint8_t *)msg, (uint16_t)len, 100);
+              }
+          }
+          uint16_t raw = (uint16_t)pad_data[3] | ((uint16_t)pad_data[4] << 8);
+          CarArm_PadUpdate(valid, (uint16_t)~raw);
+      }
+      CarArm_Task();
+      US_Task();
+      CarOLED_Task(us_valid, us_distance_mm);
+      HAL_Delay(2);
+  }
+#endif
+
 
   /* 低电平触发无源蜂鸣器：
      TIM4_CH3，PWM mode 2，极性 High */
