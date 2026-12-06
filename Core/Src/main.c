@@ -34,7 +34,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define CAR_PWM_MAX 65
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -744,11 +744,10 @@ static int16_t Car_Axis(uint8_t raw)
     else
         value += 20;
 
-    value = value * 65 / 108;
+    value = value * CAR_PWM_MAX / 108;
 
-    if (value > 65)  value = 65;
-    if (value < -65) value = -65;
-
+    if (value > CAR_PWM_MAX)  value = CAR_PWM_MAX;
+    if (value < -CAR_PWM_MAX) value = -CAR_PWM_MAX;
     return value;
 }
 
@@ -771,7 +770,7 @@ static void Car_Mix(int16_t forward, int16_t right,
     wheel[3] = forward + right - turn;
 
     /* 同比例缩放，保证混合后不超过PWM 65 */
-    int16_t peak = 65;
+    int16_t peak = CAR_PWM_MAX;
 
     for (int i = 0; i < 4; i++)
     {
@@ -787,8 +786,8 @@ static void Car_Mix(int16_t forward, int16_t right,
 
     for (int i = 0; i < 4; i++)
     {
-        command[i] = (int8_t)(
-            wheel[i] * 65 / peak * direction[i]);
+        command[i] = (int8_t)\
+        		wheel[i] * CAR_PWM_MAX / peak * direction[i];
     }
 }
 /* USER CODE END 0 */
@@ -864,7 +863,7 @@ int main(void)
               /* 厂家数据顺序：RX=5，RY=6，LX=7，LY=8 */
               int16_t forward = -Car_Axis(pad_data[8]);
               int16_t right   =  Car_Axis(pad_data[7]);
-              int16_t turn    =  Car_Axis(pad_data[5]);
+              int16_t turn    =  Car_Axis(pad_data[5]) / 2;
 
               Car_Mix(forward, right, turn, command);
           }
@@ -903,14 +902,15 @@ int main(void)
           char msg[160];
           int len = snprintf(
               msg, sizeof(msg),
-              "ready=%u valid=%u L1=%u LX=%u LY=%u RX=%u "
+              "ready=%u valid=%u L1=%u LX=%u LY=%u RX=%u RY=%u "
               "PWM=%d,%d,%d,%d tx=%u err=%u\r\n",
               (unsigned)motor_ready,
               (unsigned)valid,
               (unsigned)l1,
-              (unsigned)pad_data[7],
-              (unsigned)pad_data[8],
-              (unsigned)pad_data[5],
+              (unsigned)pad_data[7],  /* LX */
+              (unsigned)pad_data[8],  /* LY */
+              (unsigned)pad_data[5],  /* RX */
+              (unsigned)pad_data[6],  /* RY */
               (int)command[0], (int)command[1],
               (int)command[2], (int)command[3],
               (unsigned)tx_ok,
