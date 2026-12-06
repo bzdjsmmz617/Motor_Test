@@ -564,13 +564,13 @@ int main(void)
   if (soft_stop_ok)
   {
       /* 只给M3发送+15的开环PWM指令 */
-      move_start_ok = SoftMotor_PWM4(0, 0, 65, 0);
+      move_start_ok = SoftMotor_PWM4(-65, 65, -65, -65);
 
       if (move_start_ok)
       {
           for (int n = 0; n < 10; n++)
           {
-              HAL_Delay(50);
+              HAL_Delay(500);
 
               uint8_t ok = SoftMotor_Read4();
               move_sample_ok[n] = ok;
