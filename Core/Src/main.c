@@ -95,6 +95,21 @@ volatile uint8_t m3_read_after_ok = 0;
 volatile uint8_t m3_start_ok = 0;
 volatile uint8_t m3_stop_ok = 0;
 volatile uint8_t m3_test_done = 0;
+/* 四路接口始终保留，下标0～3对应M1～M4 */
+volatile int8_t speed_cmd[4] = {0, 0, 0, 0};
+volatile int32_t encoder_now[4] = {0, 0, 0, 0};
+volatile int32_t encoder_inc[4] = {0, 0, 0, 0};
+
+volatile uint32_t sample_dt_ms = 0;
+
+/* 在调试窗口修改 */
+volatile uint8_t test_motor = 1;   // 1=M1，2=M2，3=M3，4=M4
+volatile int8_t test_speed = 10;   // 初次只用+10或-10
+volatile uint8_t test_run = 0;     // 改为1，触发一次测试
+
+/* 状态：0=未就绪，1=等待，2=运行，3=完成，9=故障 */
+volatile uint8_t test_state = 0;
+volatile uint8_t test_fault = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -152,88 +167,61 @@ HAL_StatusTypeDef Motor_SetSpeed4(int8_t A,
 
     return Motor_Write(0x06, speed, 4);
 }
-/*HAL_StatusTypeDef Motor_ReadEncoderTotal(int32_t enc[4])
-{
-    uint8_t reg = 0x01;
-    uint8_t buf[16];
-
-    HAL_StatusTypeDef status;
-
-    // 告诉电机板要读取哪个寄存器
-    status = HAL_I2C_Master_Transmit(
-        &hi2c1, (0x51 << 1),
-        &reg, 1, 100
-    );
-
-    if (status != HAL_OK)
-        return status;
-    // 保存驱动板返回的原始16字节
-    for (int i = 0; i < 16; i++)
-    {
-        encoder_last_raw[i] = buf[i];
-    }
-
-    // 按厂家例程等待数据准备
-    HAL_Delay(2);
-
-    // 读取四路编码器累计值
-    status = HAL_I2C_Master_Receive(
-        &hi2c1, (0x51 << 1),
-        buf, 16, 100
-    );
-
-    if (status != HAL_OK)
-        return status;
-
-    // 四个编码器，每个占4字节
-    for (int i = 0; i < 4; i++)
-    {
-        uint32_t value =
-            ((uint32_t)buf[i * 4] << 24) |
-            ((uint32_t)buf[i * 4 + 1] << 16) |
-            ((uint32_t)buf[i * 4 + 2] << 8) |
-            ((uint32_t)buf[i * 4 + 3]);
-
-        // 保留32位有符号编码器值的位模式
-        enc[i] = (int32_t)value;
-    }
-
-    return HAL_OK;
-}*/
-// 读取四路编码器累计计数
+/* 四路编码器累计值读取：分步发送、等待、接收 */
 HAL_StatusTypeDef Motor_ReadEncoderTotal(int32_t enc[4])
 {
+    uint8_t reg = 0x01;
     uint8_t buf[16] = {0};
+    HAL_StatusTypeDef status;
 
-    // 使用 HAL 硬件 I2C 的寄存器读取方式
-    HAL_StatusTypeDef status = HAL_I2C_Mem_Read(
+    /* 1. 告诉驱动板：准备累计编码器数据 */
+    status = HAL_I2C_Master_Transmit(
         &hi2c1,
-        MOTOR_ADDR,             // 0x51 << 1
-        0x01,                   // 累计编码器寄存器
-        I2C_MEMADD_SIZE_8BIT,
-        buf,
-        16,
-        200
+        MOTOR_ADDR,
+        &reg,
+        1,
+        100
     );
 
     if (status != HAL_OK)
     {
+        motor_i2c_error = HAL_I2C_GetError(&hi2c1);
         return status;
     }
 
-    // 保留原始数据供调试使用
+    /* 2. 给驱动板准备数据的时间 */
+    HAL_Delay(2);
+
+    /* 3. 一次接收四路，共16字节 */
+    status = HAL_I2C_Master_Receive(
+        &hi2c1,
+        MOTOR_ADDR,
+        buf,
+        16,
+        100
+    );
+
+    if (status != HAL_OK)
+    {
+        motor_i2c_error = HAL_I2C_GetError(&hi2c1);
+        return status;
+    }
+
+    motor_i2c_error = 0;
+
+    /* 4. 接收成功之后，才保存原始数据 */
     for (int i = 0; i < 16; i++)
     {
         encoder_last_raw[i] = buf[i];
     }
 
-    // 每个通道占4字节，高位在前
+    /* 5. 每4字节对应一个通道，高位在前 */
     for (int i = 0; i < 4; i++)
     {
         uint32_t value =
-            ((uint32_t)buf[i * 4] << 24) |
+            ((uint32_t)buf[i * 4]     << 24) |
             ((uint32_t)buf[i * 4 + 1] << 16) |
-            ((uint32_t)buf[i * 4 + 2] << 8) |
+            ((uint32_t)buf[i * 4 + 2] << 8)  |
             ((uint32_t)buf[i * 4 + 3]);
 
         enc[i] = (int32_t)value;
@@ -276,151 +264,87 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
 
+  /* 保留这些局部变量，供现有while代码使用 */
+  int32_t previous_count[4] = {0};
+  int32_t current_count[4] = {0};
+  uint32_t run_start_ms = 0;
+  uint32_t last_sample_ms = 0;
+  uint8_t running = 0;
 
-  /* USER CODE BEGIN 2 */
+  /* 禁止进入原来的触发测试，直到重新下载其他测试程序 */
+  test_run = 0;
+  test_fault = 0;
+  test_state = 0;
 
-  // 临时数组：读取四个电机的编码器
-  int32_t before[4] = {0};
-  int32_t after[4]  = {0};
-
-  // 清空本次测试状态
-  m3_test_done = 0;
-  m3_start_ok = 0;
-  m3_stop_ok = 0;
-  m3_read_before_ok = 0;
-  m3_read_after_ok = 0;
-  motor_test_step = 0;
-
-  for (int i = 0; i < 4; i++)
-  {
-      m3_before[i] = 0;
-      m3_after[i] = 0;
-      m3_delta[i] = 0;
-  }
-
-  // 1. 检查电机驱动板通信
-  HAL_Delay(200);
-
-  motor_comm_ok = (HAL_I2C_IsDeviceReady(
-      &hi2c1, MOTOR_ADDR, 3, 100) == HAL_OK);
-
-  if (motor_comm_ok == 0)
-  {
-      motor_test_step = 90;
-      goto TEST_END;
-  }
-
-  // 2. 全部电机停止
-  motor_i2c_status = Motor_SetSpeed4(0, 0, 0, 0);
-
-  if (motor_i2c_status != HAL_OK)
-  {
-      motor_test_step = 91;
-      goto TEST_END;
-  }
-
-  HAL_Delay(100);
-
-  // 3. 设置520编码器电机类型
-  motor_i2c_status = Motor_SetType520();
-
-  if (motor_i2c_status != HAL_OK)
-  {
-      motor_test_step = 92;
-      goto TEST_END;
-  }
-
-  HAL_Delay(100);
-
-  // 4. 设置编码器极性
-  motor_i2c_status = Motor_SetPolarity();
-
-  if (motor_i2c_status != HAL_OK)
-  {
-      motor_test_step = 93;
-      goto TEST_END;
-  }
-
-  HAL_Delay(100);
-
-  // 5. 读取M3转动前的四路累计计数
-  motor_test_step = 1;
-
-  if (Motor_ReadEncoderTotal(before) == HAL_OK)
-  {
-      m3_read_before_ok = 1;
-
-      for (int i = 0; i < 4; i++)
-          m3_before[i] = before[i];
-
-      for (int i = 0; i < 16; i++)
-          m3_raw_before[i] = encoder_last_raw[i];
-  }
-
-  HAL_Delay(100);
-
-  // 6. 启动M3，其他三个电机停止
-  motor_test_step = 2;
-
-  motor_i2c_status = Motor_SetSpeed4(0, 0, 10, 0);
-
-  if (motor_i2c_status != HAL_OK)
-  {
-      motor_test_step = 94;
-      goto TEST_END;
-  }
-
-  m3_start_ok = 1;
-
-  // M3转动2秒
-  HAL_Delay(2000);
-
-  // 7. 停止全部电机
-  motor_test_step = 3;
+  /* 上电等待3秒，然后自动测试M3一次 */
+  HAL_Delay(3000);
 
   motor_i2c_status = Motor_SetSpeed4(0, 0, 0, 0);
 
-  if (motor_i2c_status != HAL_OK)
+  if (motor_i2c_status == HAL_OK)
   {
-      motor_test_step = 95;
-      goto TEST_END;
+      HAL_Delay(100);
+      motor_i2c_status = Motor_SetType520();
   }
 
-  m3_stop_ok = 1;
-  HAL_Delay(500);
-
-  // 8. 读取M3转动后的四路累计计数
-  motor_test_step = 4;
-
-  if (Motor_ReadEncoderTotal(after) == HAL_OK)
+  if (motor_i2c_status == HAL_OK)
   {
-      m3_read_after_ok = 1;
-
-      for (int i = 0; i < 4; i++)
-          m3_after[i] = after[i];
-
-      for (int i = 0; i < 16; i++)
-          m3_raw_after[i] = encoder_last_raw[i];
+      HAL_Delay(100);
+      motor_i2c_status = Motor_SetPolarity();
   }
 
-  // 9. 计算四路编码器变化量
-  if (m3_read_before_ok && m3_read_after_ok)
+  if (motor_i2c_status == HAL_OK)
   {
-      for (int i = 0; i < 4; i++)
+      HAL_Delay(100);
+
+      /* 四通道仍然保留，只启动M3 */
+      motor_i2c_status = Motor_SetSpeed4(0, 0, 10, 0);
+
+      if (motor_i2c_status == HAL_OK)
       {
-          m3_delta[i] = after[i] - before[i];
+          test_state = 2;
+          HAL_Delay(1000);
       }
   }
 
-  // 正常执行到最后
-  motor_test_step = 5;
-  m3_test_done = 1;
+  /* 保留启动/初始化是否失败的结果 */
+  if (motor_i2c_status != HAL_OK)
+  {
+      test_fault = 1;
+  }
 
-  // 10. 测试结束，无论成功失败都尝试停车
-  TEST_END:
-  Motor_SetSpeed4(0, 0, 0, 0);
+  /* 无论之前成功失败，都尝试停车 */
+  motor_i2c_status = Motor_SetSpeed4(0, 0, 0, 0);
 
-  /* USER CODE END 2 */
+  if (motor_i2c_status != HAL_OK)
+  {
+      test_fault = 2;
+  }
+  /* 电机已停车，等待稳定后只读一次 */
+  if (test_fault == 0)
+  {
+      HAL_Delay(200);
+
+      encoder_read_ok =
+          (Motor_ReadEncoderTotal(current_count) == HAL_OK);
+
+      if (encoder_read_ok)
+      {
+          for (int i = 0; i < 4; i++)
+          {
+              encoder_now[i] = current_count[i];
+          }
+      }
+  }
+  test_state = (test_fault == 0) ? 3 : 9;
+
+  /* 本次只做一次测试，不进入下面原有的主循环 */
+  while (1)
+  {
+      /* 重复发送停车，避免后续误触发 */
+      Motor_SetSpeed4(0, 0, 0, 0);
+      HAL_Delay(100);
+  }
 
   /* USER CODE END 2 */
 
@@ -428,23 +352,130 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    /* USER CODE END WHILE */
+      /* USER CODE END WHILE */
 
-    /* USER CODE BEGIN 3 */
-	 // if (Motor_ReadEncoderTotal((int32_t *)encoder_total) == HAL_OK)
-	  //{
-	  //    encoder_read_ok = 1;
-	  //}
-	 // else
-	  //{
-	      //encoder_read_ok = 0;
-	 // }
+      /* USER CODE BEGIN 3 */
 
-	  HAL_Delay(100);
+      /* 接收一次测试请求 */
+      if (test_run == 1)
+      {
+          test_run = 0;
+
+          if (!running && test_fault == 0)
+          {
+              /* 初期限制速度，避免误填较大数值 */
+              if (test_motor < 1 || test_motor > 4 ||
+                  test_speed < -20 || test_speed > 20)
+              {
+                  test_fault = 5;
+              }
+              else if (Motor_ReadEncoderTotal(previous_count) != HAL_OK)
+              {
+                  test_fault = 6;
+              }
+              else
+              {
+                  for (int i = 0; i < 4; i++)
+                  {
+                      speed_cmd[i] = 0;
+                      encoder_now[i] = previous_count[i];
+                      encoder_inc[i] = 0;
+                  }
+
+                  speed_cmd[test_motor - 1] = test_speed;
+
+                  motor_i2c_status = Motor_SetSpeed4(
+                      speed_cmd[0], speed_cmd[1],
+                      speed_cmd[2], speed_cmd[3]);
+
+                  if (motor_i2c_status != HAL_OK)
+                  {
+                      test_fault = 7;
+                  }
+                  else
+                  {
+                      run_start_ms = HAL_GetTick();
+                      last_sample_ms = run_start_ms;
+                      running = 1;
+                      test_state = 2;
+                  }
+              }
+          }
+      }
+
+      if (running)
+      {
+          uint32_t now = HAL_GetTick();
+
+          /* 运行约2秒后先停车 */
+          if ((uint32_t)(now - run_start_ms) >= 2000)
+          {
+              motor_i2c_status = Motor_SetSpeed4(0, 0, 0, 0);
+              running = 0;
+
+              for (int i = 0; i < 4; i++)
+              {
+                  speed_cmd[i] = 0;
+              }
+
+              if (motor_i2c_status == HAL_OK)
+              {
+                  test_state = 3;
+              }
+              else
+              {
+                  test_fault = 8;
+              }
+          }
+          /* 约每100ms读取一次四路累计计数 */
+          else if ((uint32_t)(now - last_sample_ms) >= 100)
+          {
+              if (Motor_ReadEncoderTotal(current_count) != HAL_OK)
+              {
+                  test_fault = 9;
+              }
+              else
+              {
+                  uint32_t sample_time = HAL_GetTick();
+
+                  sample_dt_ms = sample_time - last_sample_ms;
+                  last_sample_ms = sample_time;
+
+                  for (int i = 0; i < 4; i++)
+                  {
+                      encoder_now[i] = current_count[i];
+
+                      /* 使用无符号差值处理计数回绕 */
+                      encoder_inc[i] = (int32_t)(
+                          (uint32_t)current_count[i] -
+                          (uint32_t)previous_count[i]);
+
+                      previous_count[i] = current_count[i];
+                  }
+              }
+          }
+      }
+
+      /* 故障后锁定，并持续尝试停车 */
+      if (test_fault != 0)
+      {
+          Motor_SetSpeed4(0, 0, 0, 0);
+          running = 0;
+          test_run = 0;
+          test_state = 9;
+
+          for (int i = 0; i < 4; i++)
+          {
+              speed_cmd[i] = 0;
+          }
+
+          HAL_Delay(50);
+      }
+
+      HAL_Delay(1);
   }
   /* USER CODE END 3 */
 }
-
 /**
   * @brief System Clock Configuration
   * @retval None
