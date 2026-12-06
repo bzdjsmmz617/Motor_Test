@@ -1,0 +1,2 @@
+# Keep the original source bytes, including line endings, in imported snapshots.
+* -text

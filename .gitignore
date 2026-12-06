@@ -1,0 +1,7 @@
+# Local workspaces, environments, and build outputs
+.metadata/
+.venv/
+/Debug/
+/Release/
+/build/
+/hello.ipynb
