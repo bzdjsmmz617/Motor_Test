@@ -27,7 +27,18 @@
 /* USER CODE BEGIN Includes */
 #include "car_oled.h"
 #include "car_arm.h"
-#define ARM_BENCH_MODE 1 /* 1: arm only; 0: original car mode */
+#include "car_gate.h"
+#define CAR_USE_INTERNAL_PID 1 /* 0: previous working PWM mode */
+#define CAR_PID_LIMIT 10 /* vendor scale: nominal 0.10 m/s, NOT 10% PWM */
+#define CAR_PID_TEST_MASK 0x04U /* first test: M3 only, retain all four fields */
+#define CAR_TEST_PWM_LIMIT 35
+#if CAR_USE_INTERNAL_PID
+#define CAR_ACTIVE_LIMIT CAR_PID_LIMIT
+#define CAR_MODE_NAME "PID"
+#else
+#define CAR_ACTIVE_LIMIT CAR_TEST_PWM_LIMIT
+#define CAR_MODE_NAME "PWM"
+#endif
 #include <stdio.h>
 #include "tim.h"
 /* USER CODE END Includes */
@@ -811,8 +822,7 @@ static void Car_Mix(int16_t forward, int16_t right,
 
     for (int i = 0; i < 4; i++)
     {
-        command[i] = (int8_t)\
-        		wheel[i] * CAR_PWM_MAX / peak * direction[i];
+        command[i] = (int8_t)(wheel[i] * CAR_PWM_MAX / peak * direction[i]);
     }
 }
 /* TIM2 已配置为每 1us 计数一次 */
@@ -1048,185 +1058,100 @@ int main(void)
   MX_TIM2_Init();
   MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
-#if ARM_BENCH_MODE
-  /* Keep motor driver power OFF. This path sends no wheel commands. */
+  /* Match known-working power-up timing without the boot beep. */
+  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0);
+  if (HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3) != HAL_OK) Error_Handler();
+  HAL_Delay(400);
+  SoftMotor_Init();
+  HAL_Delay(200);
+  uint8_t stop_ok = SoftMotor_Stop4();
+  uint8_t stop_error = soft_error;
+  HAL_Delay(20);
+  uint8_t type_ok = SoftMotor_WriteConfig(0x03, 0);
+  uint8_t type_error = soft_error;
+  HAL_Delay(20);
+  uint8_t polarity_ok = SoftMotor_WriteConfig(0x04, 0);
+  uint8_t polarity_error = soft_error;
+  HAL_Delay(20);
+  uint8_t motor_ready = stop_ok && type_ok && polarity_ok;
   CarArm_Init();
   Pad_Init();
   CarOLED_Init();
   US_Init();
-  uint32_t arm_last_poll = HAL_GetTick();
+  uint32_t last_poll = HAL_GetTick(), last_report = HAL_GetTick();
+  uint8_t motor_error = !stop_ok ? stop_error :
+                        (!type_ok ? type_error : (!polarity_ok ? polarity_error : 0));
+  uint8_t motor_last_error = motor_error;
+  {
+      char msg[140];
+      int n=snprintf(msg,sizeof(msg),
+          "MOTOR INIT stop=%u/%u type=%u/%u polarity=%u/%u\r\n",
+          (unsigned)stop_ok,(unsigned)stop_error,(unsigned)type_ok,
+          (unsigned)type_error,(unsigned)polarity_ok,(unsigned)polarity_error);
+      if(n>0 && n<(int)sizeof(msg))
+          HAL_UART_Transmit(&huart1,(uint8_t*)msg,(uint16_t)n,100);
+  }
+  int8_t command[4] = {0,0,0,0};
   while (1) {
-      if ((uint32_t)(HAL_GetTick() - arm_last_poll) >= 20U) {
-          uint32_t now = HAL_GetTick();
-          /* Excessive scheduling gap invalidates old held commands. */
-          if ((uint32_t)(now - arm_last_poll) > 250U) CarArm_PadUpdate(0, 0);
-          arm_last_poll = now;
-          uint8_t valid = Pad_Read();
-          /* 每秒打印一次PS2原始数据 */
-          static uint32_t pad_debug_ms = 0;
-
-          if ((uint32_t)(HAL_GetTick() - pad_debug_ms) >= 1000U)
-          {
-              pad_debug_ms = HAL_GetTick();
-
-              char msg[100];
-              int len = snprintf(msg, sizeof(msg),
-                  "PS2 RAW: %02X %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
-                  (unsigned)pad_data[0], (unsigned)pad_data[1],
-                  (unsigned)pad_data[2], (unsigned)pad_data[3],
-                  (unsigned)pad_data[4], (unsigned)pad_data[5],
-                  (unsigned)pad_data[6], (unsigned)pad_data[7],
-                  (unsigned)pad_data[8]);
-
-              if (len > 0 && len < (int)sizeof(msg))
-              {
-                  HAL_UART_Transmit(&huart1,
-                                   (uint8_t *)msg, (uint16_t)len, 100);
-              }
-          }
-          uint16_t raw = (uint16_t)pad_data[3] | ((uint16_t)pad_data[4] << 8);
-          CarArm_PadUpdate(valid, (uint16_t)~raw);
-      }
+      /* Serial x can disarm; stop wheels before other control updates. */
       CarArm_Task();
+      uint32_t now = HAL_GetTick();
+      if ((uint32_t)(now-last_poll) >= 20U) {
+          uint8_t late = (uint32_t)(now-last_poll) > 250U;
+          last_poll = now;
+          uint8_t valid = Pad_Read();
+          uint16_t raw = (uint16_t)pad_data[3] | ((uint16_t)pad_data[4]<<8);
+          uint16_t pressed = (uint16_t)~raw;
+          int16_t forward = -Car_Axis(pad_data[8]);
+          int16_t right = Car_Axis(pad_data[7]);
+          int16_t turn = Car_Axis(pad_data[5]);
+          uint8_t centered = (forward == 0 && right == 0 && turn == 0);
+          if (late) CarArm_PadUpdate(0, 0);
+          uint16_t arm_buttons = CarGate_ArmButtons(pressed, centered);
+          CarArm_PadUpdate(valid && !late, arm_buttons);
+          for (int i=0;i<4;i++) command[i]=0;
+          if (CarGate_DriveAllowed(valid, late, arm_armed, motor_ready, pressed)) {
+              Car_Mix(forward, right, turn/2, command);
+              for (int i=0;i<4;i++)
+                  command[i]=(int8_t)((int16_t)command[i]*CAR_ACTIVE_LIMIT/CAR_PWM_MAX);
+          }
+#if CAR_USE_INTERNAL_PID
+          for (int i=0;i<4;i++)
+              if (!(CAR_PID_TEST_MASK & (1U<<i))) command[i]=0;
+#endif
+          /* Exactly one motor transaction per poll, as in working main.c. */
+          uint8_t moving = command[0] || command[1] || command[2] || command[3];
+          uint8_t ok;
+          if (!moving) {
+              /* Explicitly leave closed-loop mode for the verified zero-PWM stop. */
+              ok = SoftMotor_Stop4();
+          } else {
+#if CAR_USE_INTERNAL_PID
+              ok = SoftMotor_Speed4(command[0],command[1],command[2],command[3]);
+#else
+              ok = SoftMotor_PWM4(command[0],command[1],command[2],command[3]);
+#endif
+          }
+          motor_last_error = soft_error;
+          if (!ok) {
+              if (motor_error == 0) motor_error = motor_last_error;
+              motor_ready=0; /* latch until reset; next poll retries zero only */
+          }
+      }
+      if ((uint32_t)(HAL_GetTick()-last_report) >= 1000U) {
+          last_report=HAL_GetTick();
+          char msg[120];
+          int n=snprintf(msg,sizeof(msg),
+              "CAR mode=" CAR_MODE_NAME " ready=%u err=%u last=%u cmd=%d,%d,%d,%d limit=%u\r\n",
+              (unsigned)motor_ready,(unsigned)motor_error,(unsigned)motor_last_error,
+              (int)command[0],(int)command[1],(int)command[2],(int)command[3],
+              (unsigned)CAR_ACTIVE_LIMIT);
+          if(n>0 && n<(int)sizeof(msg))
+              HAL_UART_Transmit(&huart1,(uint8_t*)msg,(uint16_t)n,100);
+      }
       US_Task();
       CarOLED_Task(us_valid, us_distance_mm);
       HAL_Delay(2);
-  }
-#endif
-
-
-  /* 低电平触发无源蜂鸣器：
-     TIM4_CH3，PWM mode 2，极性 High */
-  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0);
-
-  if (HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3) != HAL_OK)
-  {
-      Error_Handler();
-  }
-
-  HAL_Delay(100);
-
-  /* 响 300 ms */
-  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 250);
-  HAL_Delay(300);
-
-  /* 关闭：保持输出高电平 */
-  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0);
-
-  SoftMotor_Init();
-  HAL_Delay(200);
-
-  uint8_t stop_ok = SoftMotor_Stop4();
-  HAL_Delay(20);
-
-  uint8_t type_ok = SoftMotor_WriteConfig(0x03, 0);
-  HAL_Delay(20);
-
-  uint8_t polarity_ok = SoftMotor_WriteConfig(0x04, 0);
-  HAL_Delay(20);
-
-  uint8_t motor_ready = stop_ok && type_ok && polarity_ok;
-
-  Pad_Init();
-
-  CarOLED_Init();
-  /*{
-      char boot_msg[100];
-      int n = snprintf(boot_msg, sizeof(boot_msg),
-          "OLED ready=%u addr=0x%02X err=0x%08lX\r\n",
-          (unsigned)oled_ready, (unsigned)oled_address,
-          (unsigned long)oled_error);
-      if (n > 0 && n < (int)sizeof(boot_msg))
-          HAL_UART_Transmit(&huart1, (uint8_t *)boot_msg, (uint16_t)n, 100);
-  }*/
-  US_Init();
-
-  uint32_t last_print = HAL_GetTick();
-  while (1)
-  {
-      US_Task();
-
-      uint8_t valid = Pad_Read();
-      uint8_t l1 = 0;
-      int8_t command[4] = {0, 0, 0, 0};
-
-      if (valid)
-      {
-          /* 按键低有效；L1对应第10位 */
-          uint16_t buttons =
-              (uint16_t)pad_data[3] |
-              ((uint16_t)pad_data[4] << 8);
-
-          l1 = ((buttons & (1U << 10)) == 0);
-
-          if (motor_ready && l1)
-          {
-              /* 厂家数据顺序：RX=5，RY=6，LX=7，LY=8 */
-              int16_t forward = -Car_Axis(pad_data[8]);
-              int16_t right   =  Car_Axis(pad_data[7]);
-              int16_t turn    =  Car_Axis(pad_data[5]) / 2;
-
-              Car_Mix(forward, right, turn, command);
-          }
-      }
-
-      uint8_t tx_ok;
-      if (command[0] != 0 || command[1] != 0 ||
-          command[2] != 0 || command[3] != 0
-      )
-      {
-          tx_ok = SoftMotor_PWM4
-      (
-              command[0], command[1], command[2], command[3
-      ]);
-      }
-      else
-      {
-          tx_ok = SoftMotor_Stop4
-      ();
-      }
-
-      /* 必须放在上面if/else的外面、串口打印的前面 */
-      uint8_t tx_error = soft_error
-      ;
-      /* 电机通信失败，锁定停车，复位后重新初始化 */
-      if (!tx_ok)
-      {
-          motor_ready = 0;
-          SoftMotor_Stop4();
-      }
-
-
-      if ((uint32_t)(HAL_GetTick() - last_print) >= 200U)
-      {
-          last_print = HAL_GetTick();
-
-          /* 给前一次电机写命令留出处理间隔：
-             2ms是本次诊断值，并非已确认的协议要求 */
-          HAL_Delay(2);
-
-          soft_read_ok = SoftMotor_Read4();
-
-          /* 必须紧接读取函数，避免其他通信覆盖错误码 */
-          encoder_read_error = soft_error;
-
-          if (soft_read_ok)
-          {
-              encoder_read_success++;
-              soft_read_count++;
-              /* Diagnostic text sent below, not PID plot frames. */
-          }
-          else
-          {
-              encoder_read_fail++;
-          }
-          HAL_Delay(2);
-          encoder_total_ok = SoftMotor_ReadTotal4();
-          encoder_total_error = soft_error;
-          Encoder_SendDiagnostic();
-      }
-      CarOLED_Task(us_valid, us_distance_mm);
-      HAL_Delay(20);
   }
   /* USER CODE END 2 */
 
@@ -1237,16 +1162,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-
-      if (soft_stop_ok)
-      {
-          soft_read_ok = SoftMotor_Read4();
-
-          if (soft_read_ok)
-              soft_read_count++;
-      }
-
-      HAL_Delay(100);
+      HAL_Delay(20);
   }
   /* USER CODE END 3 */
 }
