@@ -24,7 +24,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -520,6 +520,27 @@ fail:
     sw_stop();
     return 0;
 }
+/* 四路实际值分别为编码器20ms增量；
+   四路目标位置暂时填0，仅作为零参考线。 */
+static void Encoder_SendToPC(void)
+{
+    char line[128];
+
+    int len = snprintf(
+        line, sizeof(line),
+        "%d.0,0.0,%d.0,0.0,%d.0,0.0,%d.0,0.0\n",
+        (int)soft_encoder[0],
+        (int)soft_encoder[1],
+        (int)soft_encoder[2],
+        (int)soft_encoder[3]
+    );
+
+    if (len > 0 && len < (int)sizeof(line))
+    {
+        HAL_UART_Transmit(
+            &huart1, (uint8_t *)line, (uint16_t)len, 100);
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -554,14 +575,7 @@ int main(void)
   MX_I2C1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  const uint8_t msg[] = "Motor_Test UART OK\r\n";
 
-  HAL_UART_Transmit(
-      &huart1,
-      (uint8_t *)msg,
-      sizeof(msg) - 1,
-      100
-  );
   SoftMotor_Init();
   HAL_Delay(200);
 
@@ -573,13 +587,13 @@ int main(void)
   if (soft_stop_ok)
   {
       /* 只给M3发送+15的开环PWM指令 */
-      move_start_ok = SoftMotor_PWM4(-65, 65, -65, -65);
+      move_start_ok = SoftMotor_PWM4(65, 65, 65, 65);
 
       if (move_start_ok)
       {
           for (int n = 0; n < 10; n++)
           {
-              HAL_Delay(500);
+              HAL_Delay(50);
 
               uint8_t ok = SoftMotor_Read4();
               move_sample_ok[n] = ok;
@@ -591,6 +605,7 @@ int main(void)
               {
                   move_samples[n][m] = soft_encoder[m];
               }
+              Encoder_SendToPC();
           }
       }
   }
@@ -602,10 +617,20 @@ int main(void)
   /* 保留采样结果，不进入下面原有的主循环 */
   while (1)
   {
-      SoftMotor_Stop4();
+      uint8_t stopped = SoftMotor_Stop4();
+
+      if (stopped)
+      {
+          HAL_Delay(20);
+
+          if (SoftMotor_Read4())
+          {
+              Encoder_SendToPC();
+          }
+      }
+
       HAL_Delay(100);
   }
-
   /* USER CODE END 2 */
 
   /* Infinite loop */
