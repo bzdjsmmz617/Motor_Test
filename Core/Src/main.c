@@ -134,6 +134,19 @@ volatile uint8_t move_stop_ok = 0;
 volatile uint8_t move_done = 0;
 volatile uint8_t soft_type_ok = 0;
 volatile uint8_t soft_polarity_ok = 0;
+/* 超声波状态：
+   0=空闲，1=等待上升沿，2=等待下降沿，3=收到完整脉冲 */
+static volatile uint8_t us_state = 0;
+static volatile uint16_t us_rise = 0;
+static volatile uint16_t us_width = 0;
+
+static uint32_t us_start_ms = 0;
+static uint32_t us_last_trigger_ms = 0;
+
+/* 可以在调试器中查看 */
+volatile uint32_t us_echo_us = 0;
+volatile uint32_t us_distance_mm = 0;
+volatile uint8_t us_valid = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -792,6 +805,147 @@ static void Car_Mix(int16_t forward, int16_t right,
         		wheel[i] * CAR_PWM_MAX / peak * direction[i];
     }
 }
+/* TIM2 已配置为每 1us 计数一次 */
+static void US_DelayUs(uint16_t delay_us)
+{
+    uint16_t start =
+        (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
+
+    while ((uint16_t)(
+        (uint16_t)__HAL_TIM_GET_COUNTER(&htim2) - start
+    ) < delay_us)
+    {
+    }
+}
+
+static void US_Init(void)
+{
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_RESET);
+
+    us_state = 0;
+    us_valid = 0;
+    us_echo_us = 0;
+    us_distance_mm = 0;
+
+    if (HAL_TIM_Base_Start(&htim2) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    /* 允许第一次调用 US_Task 时立即开始测量 */
+    us_last_trigger_ms = HAL_GetTick() - 100U;
+}
+
+/* 由 HAL_GPIO_EXTI_IRQHandler 调用，不要在主循环手动调用 */
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    if (GPIO_Pin != GPIO_PIN_0)
+    {
+        return;
+    }
+
+    uint16_t now =
+        (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
+
+    /* 超过本次测量期限的边沿不再接收 */
+    if ((uint32_t)(HAL_GetTick() - us_start_ms) >= 30U)
+    {
+        return;
+    }
+
+    if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0) == GPIO_PIN_SET)
+    {
+        if (us_state == 1U)
+        {
+            us_rise = now;
+            us_state = 2U;
+        }
+    }
+    else
+    {
+        if (us_state == 2U)
+        {
+            /* uint16_t 相减允许计数器跨越一次回绕 */
+            us_width = (uint16_t)(now - us_rise);
+            us_state = 3U;
+        }
+    }
+}
+
+/* 在主循环反复调用；不会阻塞等待 Echo */
+static void US_Task(void)
+{
+    uint32_t now = HAL_GetTick();
+    uint16_t width = 0;
+    uint8_t result = 0;  /* 0=没有新结果，1=完整脉冲，2=超时 */
+
+    /* 避免主循环处理状态时被 Echo 中断打断 */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    if (us_state == 3U)
+    {
+        width = us_width;
+        us_state = 0U;
+        result = 1U;
+    }
+    else if ((us_state == 1U || us_state == 2U) &&
+             (uint32_t)(now - us_start_ms) >= 30U)
+    {
+        us_state = 0U;
+        result = 2U;
+    }
+
+    __set_PRIMASK(primask);
+
+    if (result == 1U)
+    {
+        us_echo_us = width;
+
+        /* 保留原始脉宽供排查；过滤明显异常脉冲 */
+        if (width >= 100U && width <= 27000U)
+        {
+            /* 按声速约 343m/s 换算，单位 mm */
+            us_distance_mm =
+                ((uint32_t)width * 343U + 1000U) / 2000U;
+            us_valid = 1U;
+        }
+        else
+        {
+            us_distance_mm = 0U;
+            us_valid = 0U;
+        }
+    }
+    else if (result == 2U)
+    {
+        us_echo_us = 0U;
+        us_distance_mm = 0U;
+        us_valid = 0U;
+    }
+
+    /* 每 100ms 发起一次测量 */
+    if (us_state == 0U &&
+        (uint32_t)(now - us_last_trigger_ms) >= 100U)
+    {
+        us_last_trigger_ms = now;
+
+        /* Echo 未恢复低电平时，不发起新测量 */
+        if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0) == GPIO_PIN_SET)
+        {
+            us_valid = 0U;
+            us_echo_us = 0U;
+            us_distance_mm = 0U;
+            return;
+        }
+
+        us_start_ms = now;
+        us_state = 1U;
+
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
+        US_DelayUs(12);
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_RESET);
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -826,6 +980,7 @@ int main(void)
   MX_I2C1_Init();
   MX_USART1_UART_Init();
   MX_TIM4_Init();
+  MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
 
   /* 低电平触发无源蜂鸣器：
@@ -862,10 +1017,13 @@ int main(void)
 
   Pad_Init();
 
-  uint32_t last_print = HAL_GetTick();
+  US_Init();
 
+  uint32_t last_print = HAL_GetTick();
   while (1)
   {
+      US_Task();
+
       uint8_t valid = Pad_Read();
       uint8_t l1 = 0;
       int8_t command[4] = {0, 0, 0, 0};
@@ -920,22 +1078,29 @@ int main(void)
       {
           last_print = HAL_GetTick();
 
-          char msg[160];
+          char msg[220];
+
           int len = snprintf(
               msg, sizeof(msg),
               "ready=%u valid=%u L1=%u LX=%u LY=%u RX=%u RY=%u "
-              "PWM=%d,%d,%d,%d tx=%u err=%u\r\n",
+              "PWM=%d,%d,%d,%d tx=%u err=%u "
+              "US_OK=%u Echo_us=%lu Dist_mm=%lu\r\n",
               (unsigned)motor_ready,
               (unsigned)valid,
               (unsigned)l1,
-              (unsigned)pad_data[7],  /* LX */
-              (unsigned)pad_data[8],  /* LY */
-              (unsigned)pad_data[5],  /* RX */
-              (unsigned)pad_data[6],  /* RY */
+              (unsigned)pad_data[7],
+              (unsigned)pad_data[8],
+              (unsigned)pad_data[5],
+              (unsigned)pad_data[6],
               (int)command[0], (int)command[1],
               (int)command[2], (int)command[3],
               (unsigned)tx_ok,
-              (unsigned)tx_error);
+              (unsigned)tx_error,
+              (unsigned)us_valid,
+              (unsigned long)us_echo_us,
+              (unsigned long)us_distance_mm
+          );
+
           if (len > 0 && len < (int)sizeof(msg))
           {
               HAL_UART_Transmit(
