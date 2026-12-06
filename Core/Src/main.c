@@ -48,6 +48,10 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+volatile uint8_t encoder_total_raw[16] = {0};
+volatile uint8_t encoder_total_ok = 0;
+volatile uint8_t encoder_total_error = 0;
+
 volatile uint8_t motor_comm_ok = 0;
 volatile uint8_t motor_test_step = 0;
 volatile HAL_StatusTypeDef motor_i2c_status;
@@ -950,6 +954,61 @@ static void US_Task(void)
         HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_RESET);
     }
 }
+
+/* Diagnostic read: manufacturer register 0x01, four signed big-endian 32-bit totals. */
+static uint8_t SoftMotor_ReadTotal4(void)
+{
+    uint8_t buf[16];
+    soft_error = 0;
+    if (!sw_start())       { soft_error = 30; goto fail; }
+    if (!sw_write(0xA2))   { soft_error = 31; goto fail; }
+    if (!sw_write(0x01))   { soft_error = 32; goto fail; }
+    HAL_Delay(2);
+    if (!sw_start())       { soft_error = 33; goto fail; }
+    if (!sw_write(0xA3))   { soft_error = 34; goto fail; }
+    for (int i=0; i<16; ++i) {
+        if (!sw_read(&buf[i], i<15)) { soft_error=35; goto fail; }
+    }
+    sw_stop();
+    for (int i=0; i<16; ++i) encoder_total_raw[i]=buf[i];
+    for (int i=0; i<4; ++i) {
+        uint32_t v=((uint32_t)buf[4*i]<<24) |
+                   ((uint32_t)buf[4*i+1]<<16) |
+                   ((uint32_t)buf[4*i+2]<<8) | buf[4*i+3];
+        encoder_total[i]=(int32_t)v;
+    }
+    return 1;
+fail:
+    sw_stop();
+    return 0;
+}
+
+static void Encoder_SendDiagnostic(void)
+{
+    char line[360];
+    int n=snprintf(line,sizeof(line),
+        "D ok=%u err=%u [%d,%d,%d,%d] raw=%02X %02X %02X %02X %02X %02X %02X %02X | "
+        "T ok=%u err=%u [%ld,%ld,%ld,%ld] raw="
+        "%02X %02X %02X %02X %02X %02X %02X %02X "
+        "%02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+        (unsigned)soft_read_ok,(unsigned)encoder_read_error,
+        (int)soft_encoder[0],(int)soft_encoder[1],(int)soft_encoder[2],(int)soft_encoder[3],
+        (unsigned)soft_raw[0],(unsigned)soft_raw[1],(unsigned)soft_raw[2],(unsigned)soft_raw[3],
+        (unsigned)soft_raw[4],(unsigned)soft_raw[5],(unsigned)soft_raw[6],(unsigned)soft_raw[7],
+        (unsigned)encoder_total_ok,(unsigned)encoder_total_error,
+        (long)encoder_total[0],(long)encoder_total[1],(long)encoder_total[2],(long)encoder_total[3],
+        (unsigned)encoder_total_raw[0],(unsigned)encoder_total_raw[1],
+        (unsigned)encoder_total_raw[2],(unsigned)encoder_total_raw[3],
+        (unsigned)encoder_total_raw[4],(unsigned)encoder_total_raw[5],
+        (unsigned)encoder_total_raw[6],(unsigned)encoder_total_raw[7],
+        (unsigned)encoder_total_raw[8],(unsigned)encoder_total_raw[9],
+        (unsigned)encoder_total_raw[10],(unsigned)encoder_total_raw[11],
+        (unsigned)encoder_total_raw[12],(unsigned)encoder_total_raw[13],
+        (unsigned)encoder_total_raw[14],(unsigned)encoder_total_raw[15]);
+    if(n>0 && n<(int)sizeof(line))
+        HAL_UART_Transmit(&huart1,(uint8_t *)line,(uint16_t)n,100);
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -1107,12 +1166,16 @@ int main(void)
           {
               encoder_read_success++;
               soft_read_count++;
-              Encoder_SendToPC();
+              /* Diagnostic text sent below, not PID plot frames. */
           }
           else
           {
               encoder_read_fail++;
           }
+          HAL_Delay(2);
+          encoder_total_ok = SoftMotor_ReadTotal4();
+          encoder_total_error = soft_error;
+          Encoder_SendDiagnostic();
       }
       CarOLED_Task(us_valid, us_distance_mm);
       HAL_Delay(20);
