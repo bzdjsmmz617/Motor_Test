@@ -130,6 +130,8 @@ volatile uint8_t move_stop_ok = 0;
 
 /* 0=未完成，1=已完成 */
 volatile uint8_t move_done = 0;
+volatile uint8_t soft_type_ok = 0;
+volatile uint8_t soft_polarity_ok = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -541,6 +543,254 @@ static void Encoder_SendToPC(void)
             &huart1, (uint8_t *)line, (uint16_t)len, 100);
     }
 }
+/* 软件I2C：向驱动板一个寄存器写入一个字节 */
+static uint8_t SoftMotor_WriteConfig(uint8_t reg, uint8_t value)
+{
+    soft_error = 0;
+
+    if (!sw_start())       { soft_error = 30; goto fail; }
+    if (!sw_write(0xA2))   { soft_error = 31; goto fail; }
+    if (!sw_write(reg))    { soft_error = 32; goto fail; }
+    if (!sw_write(value))  { soft_error = 33; goto fail; }
+
+    sw_stop();
+    return 1;
+
+fail:
+    sw_stop();
+    return 0;
+}
+/* 四路内置闭环速度控制，指令范围 -100～100 */
+static uint8_t SoftMotor_Speed4(int8_t m1, int8_t m2,
+                               int8_t m3, int8_t m4)
+{
+    uint8_t data[4] = {
+        (uint8_t)m1, (uint8_t)m2,
+        (uint8_t)m3, (uint8_t)m4
+    };
+
+    soft_error = 0;
+
+    if (!sw_start())       { soft_error = 40; goto fail; }
+    if (!sw_write(0xA2))   { soft_error = 41; goto fail; }
+    if (!sw_write(0x06))   { soft_error = 42; goto fail; }
+
+    for (int i = 0; i < 4; i++)
+    {
+        if (!sw_write(data[i]))
+        {
+            soft_error = 43;
+            goto fail;
+        }
+    }
+
+    sw_stop();
+    return 1;
+
+fail:
+    sw_stop();
+    return 0;
+}
+/* PS2：按厂家接线，PA3输入，PA0/1/2输出 */
+#define PAD_CLK GPIO_PIN_0
+#define PAD_CS  GPIO_PIN_1
+#define PAD_DO  GPIO_PIN_2
+#define PAD_DI  GPIO_PIN_3
+
+static uint8_t pad_data[9];
+
+static void Pad_DelayUs(uint32_t us)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t ticks = (SystemCoreClock / 1000000U) * us;
+
+    while ((uint32_t)(DWT->CYCCNT - start) < ticks) {}
+}
+
+static void Pad_Pin(uint16_t pin, uint8_t high)
+{
+    HAL_GPIO_WritePin(GPIOA, pin,
+                     high ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/* 低位先传；保留厂家例程的时钟顺序 */
+static uint8_t Pad_Transfer(uint8_t tx)
+{
+    uint8_t rx = 0;
+
+    for (uint8_t bit = 0; bit < 8; bit++)
+    {
+        Pad_Pin(PAD_DO, (tx >> bit) & 1U);
+
+        Pad_Pin(PAD_CLK, 1);
+        Pad_DelayUs(5);
+        Pad_Pin(PAD_CLK, 0);
+        Pad_DelayUs(5);
+        Pad_Pin(PAD_CLK, 1);
+
+        if (HAL_GPIO_ReadPin(GPIOA, PAD_DI) == GPIO_PIN_SET)
+            rx |= (uint8_t)(1U << bit);
+    }
+
+    Pad_DelayUs(16);
+    return rx;
+}
+
+static void Pad_Frame(const uint8_t *tx, uint8_t *rx,
+                      uint8_t count)
+{
+    Pad_Pin(PAD_CS, 0);
+    Pad_DelayUs(16);
+
+    for (uint8_t i = 0; i < count; i++)
+    {
+        uint8_t value = Pad_Transfer(tx[i]);
+        if (rx != NULL)
+            rx[i] = value;
+    }
+
+    Pad_Pin(PAD_CS, 1);
+    Pad_Pin(PAD_DO, 1);
+    Pad_DelayUs(16);
+}
+
+static void Pad_Init(void)
+{
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+    HAL_GPIO_WritePin(GPIOA, PAD_CLK | PAD_CS | PAD_DO,
+                      GPIO_PIN_SET);
+
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin = PAD_CLK | PAD_CS | PAD_DO;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    gpio.Pin = PAD_DI;
+    gpio.Mode = GPIO_MODE_INPUT;
+    gpio.Pull = GPIO_PULLDOWN;
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    HAL_Delay(500);
+
+    const uint8_t poll[5] = {0x01, 0x42, 0, 0, 0};
+    const uint8_t enter[9] =
+        {0x01, 0x43, 0, 1, 0, 0, 0, 0, 0};
+    const uint8_t analog[9] =
+        {0x01, 0x44, 0, 1, 3, 0, 0, 0, 0};
+    const uint8_t leave[9] =
+        {0x01, 0x43, 0, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A};
+
+    for (int i = 0; i < 3; i++)
+    {
+        Pad_Frame(poll, NULL, 5);
+        HAL_Delay(20);
+    }
+
+    Pad_Frame(enter, NULL, 9);
+    HAL_Delay(20);
+    Pad_Frame(analog, NULL, 9);
+    HAL_Delay(20);
+    Pad_Frame(leave, NULL, 9);
+    HAL_Delay(20);
+}
+
+static uint8_t Pad_Read(void)
+{
+    const uint8_t poll[9] =
+        {0x01, 0x42, 0, 0, 0, 0, 0, 0, 0};
+
+    Pad_Frame(poll, pad_data, 9);
+
+    /* 本版接受厂家配置的0x73模拟模式 */
+    return (pad_data[1] == 0x73 &&
+            pad_data[2] == 0x5A);
+}
+
+/* 左摇杆Y：中心死区，最大指令±20 */
+static int8_t Pad_Speed(uint8_t ly)
+{
+    int value = 128 - (int)ly;
+
+    if (value >= -20 && value <= 20)
+        return 0;
+
+    if (value > 20)
+        value -= 20;
+    else
+        value += 20;
+
+    value = value * 20 / 108;
+
+    if (value > 20)  value = 20;
+    if (value < -20) value = -20;
+
+    return (int8_t)value;
+}
+/* 摇杆0～255 -> -65～65，中心死区20 */
+static int16_t Car_Axis(uint8_t raw)
+{
+    int16_t value = (int16_t)raw - 128;
+
+    if (value >= -20 && value <= 20)
+        return 0;
+
+    if (value > 0)
+        value -= 20;
+    else
+        value += 20;
+
+    value = value * 65 / 108;
+
+    if (value > 65)  value = 65;
+    if (value < -65) value = -65;
+
+    return value;
+}
+
+/*
+ * forward：正值前进
+ * right：正值向右横移
+ * turn：正值向右旋转
+ *
+ * command顺序：M1左前、M2右前、M3左后、M4右后
+ */
+static void Car_Mix(int16_t forward, int16_t right,
+                    int16_t turn, int8_t command[4])
+{
+    int16_t wheel[4];
+
+    /* 先计算各轮沿车身前进方向的速度 */
+    wheel[0] = forward + right + turn;
+    wheel[1] = forward - right - turn;
+    wheel[2] = forward - right + turn;
+    wheel[3] = forward + right - turn;
+
+    /* 同比例缩放，保证混合后不超过PWM 65 */
+    int16_t peak = 65;
+
+    for (int i = 0; i < 4; i++)
+    {
+        int16_t magnitude =
+            (wheel[i] >= 0) ? wheel[i] : -wheel[i];
+
+        if (magnitude > peak)
+            peak = magnitude;
+    }
+
+    /* 你实测的四轮前进符号：--+- */
+    const int8_t direction[4] = {-1, -1, 1, -1};
+
+    for (int i = 0; i < 4; i++)
+    {
+        command[i] = (int8_t)(
+            wheel[i] * 65 / peak * direction[i]);
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -579,57 +829,100 @@ int main(void)
   SoftMotor_Init();
   HAL_Delay(200);
 
-  soft_stop_ok = SoftMotor_Stop4();
+  uint8_t stop_ok = SoftMotor_Stop4();
+  HAL_Delay(20);
 
-  /* 给操作者留出时间：之后M3会自动运行一次 */
-  HAL_Delay(3000);
+  uint8_t type_ok = SoftMotor_WriteConfig(0x03, 0);
+  HAL_Delay(20);
 
-  if (soft_stop_ok)
-  {
-      /* 只给M3发送+15的开环PWM指令 */
-      move_start_ok = SoftMotor_PWM4(65, 65, 65, 65);
+  uint8_t polarity_ok = SoftMotor_WriteConfig(0x04, 0);
+  HAL_Delay(20);
 
-      if (move_start_ok)
-      {
-          for (int n = 0; n < 10; n++)
-          {
-              HAL_Delay(50);
+  uint8_t motor_ready = stop_ok && type_ok && polarity_ok;
 
-              uint8_t ok = SoftMotor_Read4();
-              move_sample_ok[n] = ok;
+  Pad_Init();
 
-              if (!ok)
-                  break;
+  uint32_t last_print = HAL_GetTick();
 
-              for (int m = 0; m < 4; m++)
-              {
-                  move_samples[n][m] = soft_encoder[m];
-              }
-              Encoder_SendToPC();
-          }
-      }
-  }
-
-  /* 无论启动是否成功，都尝试停车 */
-  move_stop_ok = SoftMotor_Stop4();
-  move_done = 1;
-
-  /* 保留采样结果，不进入下面原有的主循环 */
   while (1)
   {
-      uint8_t stopped = SoftMotor_Stop4();
+      uint8_t valid = Pad_Read();
+      uint8_t l1 = 0;
+      int8_t command[4] = {0, 0, 0, 0};
 
-      if (stopped)
+      if (valid)
       {
-          HAL_Delay(20);
+          /* 按键低有效；L1对应第10位 */
+          uint16_t buttons =
+              (uint16_t)pad_data[3] |
+              ((uint16_t)pad_data[4] << 8);
 
-          if (SoftMotor_Read4())
+          l1 = ((buttons & (1U << 10)) == 0);
+
+          if (motor_ready && l1)
           {
-              Encoder_SendToPC();
+              /* 厂家数据顺序：RX=5，RY=6，LX=7，LY=8 */
+              int16_t forward = -Car_Axis(pad_data[8]);
+              int16_t right   =  Car_Axis(pad_data[7]);
+              int16_t turn    =  Car_Axis(pad_data[5]);
+
+              Car_Mix(forward, right, turn, command);
           }
       }
 
-      HAL_Delay(100);
+      uint8_t tx_ok;
+      if (command[0] != 0 || command[1] != 0 ||
+          command[2] != 0 || command[3] != 0
+      )
+      {
+          tx_ok = SoftMotor_PWM4
+      (
+              command[0], command[1], command[2], command[3
+      ]);
+      }
+      else
+      {
+          tx_ok = SoftMotor_Stop4
+      ();
+      }
+
+      /* 必须放在上面if/else的外面、串口打印的前面 */
+      uint8_t tx_error = soft_error
+      ;
+      /* 电机通信失败，锁定停车，复位后重新初始化 */
+      if (!tx_ok)
+      {
+          motor_ready = 0;
+          SoftMotor_Stop4();
+      }
+
+      if ((uint32_t)(HAL_GetTick() - last_print) >= 200U)
+      {
+          last_print = HAL_GetTick();
+
+          char msg[160];
+          int len = snprintf(
+              msg, sizeof(msg),
+              "ready=%u valid=%u L1=%u LX=%u LY=%u RX=%u "
+              "PWM=%d,%d,%d,%d tx=%u err=%u\r\n",
+              (unsigned)motor_ready,
+              (unsigned)valid,
+              (unsigned)l1,
+              (unsigned)pad_data[7],
+              (unsigned)pad_data[8],
+              (unsigned)pad_data[5],
+              (int)command[0], (int)command[1],
+              (int)command[2], (int)command[3],
+              (unsigned)tx_ok,
+              (unsigned)tx_error);
+          if (len > 0 && len < (int)sizeof(msg))
+          {
+              HAL_UART_Transmit(
+                  &huart1, (uint8_t *)msg, (uint16_t)len, 100);
+          }
+      }
+
+      HAL_Delay(20);
   }
   /* USER CODE END 2 */
 
