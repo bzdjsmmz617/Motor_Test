@@ -25,6 +25,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "car_oled.h"
 #include <stdio.h>
 #include "tim.h"
 /* USER CODE END Includes */
@@ -147,6 +148,9 @@ static uint32_t us_last_trigger_ms = 0;
 volatile uint32_t us_echo_us = 0;
 volatile uint32_t us_distance_mm = 0;
 volatile uint8_t us_valid = 0;
+volatile uint8_t encoder_read_error = 0;
+volatile uint32_t encoder_read_success = 0;
+volatile uint32_t encoder_read_fail = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -1018,6 +1022,16 @@ int main(void)
 
   Pad_Init();
 
+  CarOLED_Init();
+  /*{
+      char boot_msg[100];
+      int n = snprintf(boot_msg, sizeof(boot_msg),
+          "OLED ready=%u addr=0x%02X err=0x%08lX\r\n",
+          (unsigned)oled_ready, (unsigned)oled_address,
+          (unsigned long)oled_error);
+      if (n > 0 && n < (int)sizeof(boot_msg))
+          HAL_UART_Transmit(&huart1, (uint8_t *)boot_msg, (uint16_t)n, 100);
+  }*/
   US_Init();
 
   uint32_t last_print = HAL_GetTick();
@@ -1075,40 +1089,32 @@ int main(void)
           SoftMotor_Stop4();
       }
 
+
       if ((uint32_t)(HAL_GetTick() - last_print) >= 200U)
       {
           last_print = HAL_GetTick();
 
-          char msg[220];
+          /* 给前一次电机写命令留出处理间隔：
+             2ms是本次诊断值，并非已确认的协议要求 */
+          HAL_Delay(2);
 
-          int len = snprintf(
-              msg, sizeof(msg),
-              "ready=%u valid=%u L1=%u LX=%u LY=%u RX=%u RY=%u "
-              "PWM=%d,%d,%d,%d tx=%u err=%u "
-              "US_OK=%u Echo_us=%lu Dist_mm=%lu\r\n",
-              (unsigned)motor_ready,
-              (unsigned)valid,
-              (unsigned)l1,
-              (unsigned)pad_data[7],
-              (unsigned)pad_data[8],
-              (unsigned)pad_data[5],
-              (unsigned)pad_data[6],
-              (int)command[0], (int)command[1],
-              (int)command[2], (int)command[3],
-              (unsigned)tx_ok,
-              (unsigned)tx_error,
-              (unsigned)us_valid,
-              (unsigned long)us_echo_us,
-              (unsigned long)us_distance_mm
-          );
+          soft_read_ok = SoftMotor_Read4();
 
-          if (len > 0 && len < (int)sizeof(msg))
+          /* 必须紧接读取函数，避免其他通信覆盖错误码 */
+          encoder_read_error = soft_error;
+
+          if (soft_read_ok)
           {
-              HAL_UART_Transmit(
-                  &huart1, (uint8_t *)msg, (uint16_t)len, 100);
+              encoder_read_success++;
+              soft_read_count++;
+              Encoder_SendToPC();
+          }
+          else
+          {
+              encoder_read_fail++;
           }
       }
-
+      CarOLED_Task(us_valid, us_distance_mm);
       HAL_Delay(20);
   }
   /* USER CODE END 2 */
