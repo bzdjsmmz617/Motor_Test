@@ -19,12 +19,14 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "i2c.h"
+#include "tim.h"
 #include "usart.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include "tim.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -823,7 +825,26 @@ int main(void)
   MX_GPIO_Init();
   MX_I2C1_Init();
   MX_USART1_UART_Init();
+  MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
+
+  /* 低电平触发无源蜂鸣器：
+     TIM4_CH3，PWM mode 2，极性 High */
+  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0);
+
+  if (HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3) != HAL_OK)
+  {
+      Error_Handler();
+  }
+
+  HAL_Delay(100);
+
+  /* 响 300 ms */
+  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 250);
+  HAL_Delay(300);
+
+  /* 关闭：保持输出高电平 */
+  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0);
 
   SoftMotor_Init();
   HAL_Delay(200);
